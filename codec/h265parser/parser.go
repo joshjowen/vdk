@@ -463,8 +463,12 @@ func (self CodecData) Resolution() string {
 }
 
 func (self CodecData) Tag() string {
-	//return fmt.Sprintf("hvc1.%02X%02X%02X", self.RecordInfo.AVCProfileIndication, self.RecordInfo.ProfileCompatibility, self.RecordInfo.AVCLevelIndication)
-	return "hev1.1.6.L120.90"
+	if len(self.RecordInfo.SPS) > 0 {
+		if ptl, err := spsPTL(self.RecordInfo.SPS[0]); err == nil {
+			return ptl.CodecString("hvc1")
+		}
+	}
+	return "hvc1.1.6.L120.90"
 }
 
 func (self CodecData) Bandwidth() string {
@@ -501,9 +505,15 @@ func NewCodecDataFromAVCDecoderConfRecord(record []byte) (self CodecData, err er
 
 func NewCodecDataFromVPSAndSPSAndPPS(vps, sps, pps []byte) (self CodecData, err error) {
 	recordinfo := AVCDecoderConfRecord{}
-	recordinfo.AVCProfileIndication = sps[3]
-	recordinfo.ProfileCompatibility = sps[4]
-	recordinfo.AVCLevelIndication = sps[5]
+	if len(vps) < 3 || len(sps) < 16 || len(pps) < 3 {
+		err = ErrDecconfInvalid
+		return
+	}
+	if ptl, perr := spsPTL(sps); perr == nil {
+		recordinfo.AVCProfileIndication = ptl.SpaceTierProfile
+		recordinfo.ProfileCompatibility = ptl.Compat[0]
+		recordinfo.AVCLevelIndication = ptl.Level
+	}
 	recordinfo.SPS = [][]byte{sps}
 	recordinfo.PPS = [][]byte{pps}
 	recordinfo.VPS = [][]byte{vps}
@@ -625,9 +635,17 @@ func (self AVCDecoderConfRecord) Len() (n int) {
 
 func (self AVCDecoderConfRecord) Marshal(b []byte, si SPSInfo) (n int) {
 	b[0] = 1
-	b[1] = self.AVCProfileIndication
-	b[2] = self.ProfileCompatibility
-	b[3] = self.AVCLevelIndication
+	if ptl, err := spsPTL(self.SPS[0]); err == nil {
+		// HEVCDecoderConfigurationRecord general profile/tier/level fields
+		b[1] = ptl.SpaceTierProfile
+		copy(b[2:6], ptl.Compat[:])
+		copy(b[6:12], ptl.Constraint[:])
+		b[12] = ptl.Level
+	} else {
+		b[1] = self.AVCProfileIndication
+		b[2] = self.ProfileCompatibility
+		b[3] = self.AVCLevelIndication
+	}
 	b[21] = 3
 	b[22] = 3
 	n += 23

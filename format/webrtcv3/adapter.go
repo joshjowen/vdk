@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/joshjowen/vdk/codec/h264parser"
+	"github.com/joshjowen/vdk/codec/h265parser"
 
 	"github.com/joshjowen/vdk/av"
 	"github.com/pion/interceptor"
@@ -19,6 +21,7 @@ var (
 	ErrorNotFound          = errors.New("WebRTC Stream Not Found")
 	ErrorCodecNotSupported = errors.New("WebRTC Codec Not Supported")
 	ErrorClientOffline     = errors.New("WebRTC Client Offline")
+	ErrorH265NotOffered    = errors.New("WebRTC browser did not offer H265; use MSE or HLS for this stream")
 	ErrorNotTrackAvailable = errors.New("WebRTC Not Track Available")
 	ErrorIgnoreAudioTrack  = errors.New("WebRTC Ignore Audio Track codec not supported WebRTC support only PCM_ALAW or PCM_MULAW")
 )
@@ -35,6 +38,7 @@ type Muxer struct {
 type Stream struct {
 	codec av.CodecData
 	track *webrtc.TrackLocalStaticSample
+	h265  *h265Writer
 }
 type Options struct {
 	// ICEServers is a required array of ICE server URLs to connect to (e.g., STUN or TURN server URLs)
@@ -72,6 +76,9 @@ func (element *Muxer) NewPeerConnection(configuration webrtc.Configuration) (*we
 	}
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterDefaultCodecs(); err != nil {
+		return nil, err
+	}
+	if err := registerH265(m); err != nil {
 		return nil, err
 	}
 	i := &interceptor.Registry{}
@@ -119,8 +126,33 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 	}()
 	for i, i2 := range streams {
 		var track *webrtc.TrackLocalStaticSample
+		var h265w *h265Writer
 		if i2.Type().IsVideo() {
-			if i2.Type() == av.H264 {
+			if i2.Type() == av.H265 {
+				if !strings.Contains(strings.ToUpper(string(sdpB)), "H265") {
+					return "", ErrorH265NotOffered
+				}
+				rtpTrack, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+					MimeType:  MimeTypeH265,
+					ClockRate: h265ClockRate,
+				}, "pion-rtsp-video", "pion-video")
+				if err != nil {
+					return "", err
+				}
+				rtpSender, err := peerConnection.AddTrack(rtpTrack)
+				if err != nil {
+					return "", err
+				}
+				go func() {
+					rtcpBuf := make([]byte, 1500)
+					for {
+						if _, _, rtcpErr := rtpSender.Read(rtcpBuf); rtcpErr != nil {
+							return
+						}
+					}
+				}()
+				h265w = newH265Writer(rtpTrack, i2.(h265parser.CodecData))
+			} else if i2.Type() == av.H264 {
 				track, err = webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{
 					MimeType: webrtc.MimeTypeH264,
 				}, "pion-rtsp-video", "pion-video")
@@ -174,7 +206,7 @@ func (element *Muxer) WriteHeader(streams []av.CodecData, sdp64 string) (string,
 				}()
 			}
 		}
-		element.streams[int8(i)] = &Stream{track: track, codec: i2}
+		element.streams[int8(i)] = &Stream{track: track, codec: i2, h265: h265w}
 	}
 	if len(element.streams) == 0 {
 		return "", ErrorNotTrackAvailable
@@ -265,6 +297,15 @@ func (element *Muxer) WritePacket(pkt av.Packet) (err error) {
 				}
 
 			*/
+		case av.H265:
+			nalus, _ := h264parser.SplitNALUs(pkt.Data)
+			for _, nalu := range nalus {
+				if err = tmp.h265.WriteNAL(nalu, pkt.Time); err != nil {
+					return err
+				}
+			}
+			WritePacketSuccess = true
+			return
 		case av.PCM_ALAW:
 		case av.OPUS:
 		case av.PCM_MULAW:
