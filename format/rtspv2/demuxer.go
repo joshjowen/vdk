@@ -176,10 +176,29 @@ func (client *RTSPClient) handleH264Payload(content, nal []byte, retmap []*av.Pa
 }
 
 func (client *RTSPClient) handleH265Payload(nal []byte, retmap []*av.Packet) []*av.Packet {
+	if len(nal) < 3 {
+		return retmap
+	}
 	naluType := (nal[0] >> 1) & 0x3f
+	switch {
+	case naluType <= h265parser.NAL_UNIT_CODED_SLICE_CRA:
+		// all single-NAL VCL slices (TRAIL/TSA/STSA/RADL/RASL and IRAP types 16..21)
+		retmap = client.appendVideoPacket(retmap, nal, naluType >= h265parser.NAL_UNIT_CODED_SLICE_BLA_W_LP)
+		return retmap
+	case naluType == 48: // aggregation packet (RFC 7798): [hdr(2)] ([size(2)] [nal])*
+		data := nal[2:]
+		for len(data) >= 2 {
+			size := int(data[0])<<8 | int(data[1])
+			data = data[2:]
+			if size == 0 || size > len(data) {
+				break
+			}
+			retmap = client.handleH265Payload(data[:size], retmap)
+			data = data[size:]
+		}
+		return retmap
+	}
 	switch naluType {
-	case h265parser.NAL_UNIT_CODED_SLICE_TRAIL_R:
-		retmap = client.appendVideoPacket(retmap, nal, false)
 	case h265parser.NAL_UNIT_VPS:
 		client.CodecUpdateVPS(nal)
 	case h265parser.NAL_UNIT_SPS:
@@ -200,7 +219,7 @@ func (client *RTSPClient) handleH265Payload(nal []byte, retmap []*av.Packet) []*
 			client.BufferRtpPacket.Write(nal[3:])
 		case 1:
 			client.BufferRtpPacket.Write(nal[3:])
-			retmap = client.appendVideoPacket(retmap, client.BufferRtpPacket.Bytes(), naluType == h265parser.NAL_UNIT_CODED_SLICE_IDR_W_RADL)
+			retmap = client.appendVideoPacket(retmap, client.BufferRtpPacket.Bytes(), naluType >= h265parser.NAL_UNIT_CODED_SLICE_BLA_W_LP && naluType <= h265parser.NAL_UNIT_CODED_SLICE_CRA)
 		default:
 			client.BufferRtpPacket.Write(nal[3:])
 		}
