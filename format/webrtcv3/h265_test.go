@@ -40,6 +40,13 @@ func TestH265Payloads(t *testing.T) {
 
 // Loopback: a pion "browser" that offers H265 receives our packets through the Muxer.
 func TestH265WebRTCLoopback(t *testing.T) {
+	// browsers offer varying levels/profiles, and also offer H264 (which always matches exactly)
+	for _, fmtp := range []string{"level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST", "level-id=120;profile-id=1;tier-flag=0;tx-mode=SRST", "profile-id=2;level-id=153", ""} {
+		t.Run(fmtp, func(t *testing.T) { testH265Loopback(t, fmtp) })
+	}
+}
+
+func testH265Loopback(t *testing.T, browserFmtp string) {
 	vps, sps, pps := testH265ParamSets()
 	codec, err := h265parser.NewCodecDataFromVPSAndSPSAndPPS(vps, sps, pps)
 	if err != nil {
@@ -47,7 +54,13 @@ func TestH265WebRTCLoopback(t *testing.T) {
 	}
 
 	me := &webrtc.MediaEngine{}
-	if err := registerH265(me); err != nil {
+	if err := me.RegisterDefaultCodecs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: MimeTypeH265, ClockRate: h265ClockRate, SDPFmtpLine: browserFmtp},
+		PayloadType:        126,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
 		t.Fatal(err)
 	}
 	browser, err := webrtc.NewAPI(webrtc.WithMediaEngine(me)).NewPeerConnection(webrtc.Configuration{})

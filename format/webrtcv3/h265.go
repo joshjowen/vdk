@@ -20,15 +20,17 @@ const (
 	h265FUType      = 49
 )
 
-// h265Fmtp is what Chrome/Safari offer for hardware HEVC (Main profile, up to level 3.1).
-const h265Fmtp = "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST"
+// H265 is registered with an empty fmtp line on purpose. pion only falls back to
+// mime-only ("partial") codec matches when no codec at all matches exactly, and H264
+// always matches exactly, so an H265 entry with pinned level/profile values would be
+// silently dropped whenever the browser offers different ones. An empty fmtp matches any
+// offered H265 line exactly and the answer echoes the browser's own parameters.
 
 func registerH265(m *webrtc.MediaEngine) error {
 	return m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:    MimeTypeH265,
-			ClockRate:   h265ClockRate,
-			SDPFmtpLine: h265Fmtp,
+			MimeType:  MimeTypeH265,
+			ClockRate: h265ClockRate,
 			RTCPFeedback: []webrtc.RTCPFeedback{
 				{Type: "goog-remb"}, {Type: "ccm", Parameter: "fir"}, {Type: "nack"}, {Type: "nack", Parameter: "pli"},
 			},
