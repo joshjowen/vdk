@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/joshjowen/vdk/av"
@@ -96,6 +97,19 @@ type RTSPClient struct {
 	sequenceNumber      int
 	end                 int
 	offset              int
+
+	// UDP transport state
+	udp            bool
+	udpTracks      []*udpTrack
+	udpFrames      chan *[]byte
+	udpDone        chan struct{}
+	udpOnce        sync.Once
+	udpFirst       *[]byte
+	srvRTPPort     int
+	srvRTCPPort    int
+	srvSource      string
+	sessionTimeout int
+	reqMu          sync.Mutex
 }
 
 type RTSPClientOptions struct {
@@ -106,9 +120,37 @@ type RTSPClientOptions struct {
 	DisableAudio       bool
 	OutgoingProxy      bool
 	InsecureSkipVerify bool
+	// Transport is "tcp" (default, interleaved), "udp" or "auto" (UDP, falling back to TCP).
+	// UDP is not used for rtsps:// URLs.
+	Transport string
+
+	probeUDP bool
 }
 
+// Dial connects using the configured transport. In "auto" mode UDP is tried first
+// and TCP is used if UDP SETUP fails or no UDP packets arrive.
 func Dial(options RTSPClientOptions) (*RTSPClient, error) {
+	switch strings.ToLower(options.Transport) {
+	case TransportUDP:
+		options.Transport = TransportUDP
+		return dial(options)
+	case TransportAuto:
+		options.Transport = TransportUDP
+		options.probeUDP = true
+		c, err := dial(options)
+		if err == nil {
+			return c, nil
+		}
+		log.Println("RTSP Client: UDP failed, falling back to TCP:", err)
+		options.Transport = TransportTCP
+		options.probeUDP = false
+	default:
+		options.Transport = TransportTCP
+	}
+	return dial(options)
+}
+
+func dial(options RTSPClientOptions) (rc *RTSPClient, rerr error) {
 	client := &RTSPClient{
 		headers:             make(map[string]string),
 		Signals:             make(chan int, 100),
@@ -127,6 +169,15 @@ func Dial(options RTSPClientOptions) (*RTSPClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	client.udp = options.Transport == TransportUDP && client.pURL.Scheme != "rtsps"
+	defer func() {
+		if rerr != nil {
+			client.closeUDP()
+			if client.conn != nil {
+				client.conn.Close()
+			}
+		}
+	}()
 	conn, err := net.DialTimeout("tcp", client.pURL.Host, client.options.DialTimeout)
 	if err != nil {
 		return nil, err
@@ -161,8 +212,26 @@ func Dial(options RTSPClientOptions) (*RTSPClient, error) {
 			}
 			continue
 		}
-		err = client.request(SETUP, map[string]string{"Transport": "RTP/AVP/TCP;unicast;interleaved=" + strconv.Itoa(client.chTMP) + "-" + strconv.Itoa(client.chTMP+1)}, client.ControlTrack(i2.Control), false, false)
+		transport := "RTP/AVP/TCP;unicast;interleaved=" + strconv.Itoa(client.chTMP) + "-" + strconv.Itoa(client.chTMP+1)
+		var rtpConn, rtcpConn *net.UDPConn
+		if client.udp {
+			rtpConn, rtcpConn, err = listenUDPPair()
+			if err != nil {
+				return nil, err
+			}
+			port := rtpConn.LocalAddr().(*net.UDPAddr).Port
+			transport = fmt.Sprintf("RTP/AVP;unicast;client_port=%d-%d", port, port+1)
+			client.srvRTPPort, client.srvRTCPPort, client.srvSource = 0, 0, ""
+		}
+		err = client.request(SETUP, map[string]string{"Transport": transport}, client.ControlTrack(i2.Control), false, false)
+		if err == nil && client.udp {
+			err = client.addUDPTrack(client.chTMP, rtpConn, rtcpConn)
+		}
 		if err != nil {
+			if rtpConn != nil {
+				rtpConn.Close()
+				rtcpConn.Close()
+			}
 			return nil, err
 		}
 		if i2.AVType == VIDEO {
@@ -243,6 +312,16 @@ func Dial(options RTSPClientOptions) (*RTSPClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	if client.udp {
+		client.startUDPReaders()
+		if client.options.probeUDP {
+			if err = client.waitFirstUDP(); err != nil {
+				return nil, err
+			}
+		}
+		go client.startStreamUDP()
+		return client, nil
+	}
 	go client.startStream()
 	return client, nil
 }
@@ -305,26 +384,9 @@ func (client *RTSPClient) startStream() {
 				return
 			}
 
-			//atomic.AddInt64(&client.Bitrate, int64(length+4))
-			if client.options.OutgoingProxy {
-				if len(client.OutgoingProxyQueue) < 2000 {
-					client.OutgoingProxyQueue <- &content
-				} else {
-					client.Println("RTSP Client OutgoingProxy Chanel Full")
-					return
-				}
-			}
-			pkt, got := client.RTPDemuxer(&content)
-			if !got {
-				continue
-			}
-
-			for _, i2 := range pkt {
-				if len(client.OutgoingPacketQueue) > 2000 {
-					client.Println("RTSP Client OutgoingPacket Chanel Full")
-					return
-				}
-				client.OutgoingPacketQueue <- i2
+			if err := client.handleInterleavedRTP(&content); err != nil {
+				client.Println(err)
+				return
 			}
 		case 0x52:
 			var responseTmp []byte
@@ -440,6 +502,11 @@ func (client *RTSPClient) request(method string, customHeaders map[string]string
 		if val, ok := res["Session"]; ok {
 			splits2 := strings.Split(val, ";")
 			client.session = strings.TrimSpace(splits2[0])
+			for _, sp := range splits2[1:] {
+				if sp = strings.TrimSpace(sp); strings.HasPrefix(sp, "timeout=") {
+					client.sessionTimeout, _ = strconv.Atoi(strings.TrimPrefix(sp, "timeout="))
+				}
+			}
 			client.headers["Session"] = strings.TrimSpace(splits2[0])
 		}
 		if val, ok := res["Content-Base"]; ok {
@@ -483,6 +550,7 @@ func (client *RTSPClient) request(method string, customHeaders map[string]string
 		if method == SETUP {
 			//deep := stringInBetween(builder.String(), "interleaved=", ";")
 			if val, ok := res["Transport"]; ok {
+				client.srvRTPPort, client.srvRTCPPort, client.srvSource = parseTransportPorts(val)
 				splits2 := strings.Split(val, ";")
 				for _, vs := range splits2 {
 					if strings.Contains(vs, "interleaved") {
@@ -506,9 +574,12 @@ func (client *RTSPClient) request(method string, customHeaders map[string]string
 }
 
 func (client *RTSPClient) Close() {
+	client.closeUDP()
 	if client.conn != nil {
+		client.reqMu.Lock()
 		client.conn.SetDeadline(time.Now().Add(time.Second))
 		client.request(TEARDOWN, nil, client.control, false, true)
+		client.reqMu.Unlock()
 		err := client.conn.Close()
 		client.Println("RTSP Client Close", err)
 	}
@@ -670,7 +741,7 @@ func (client *RTSPClient) CodecUpdateVPS(val []byte) {
 // Println mini logging functions
 func (client *RTSPClient) Println(v ...interface{}) {
 	if client.options.Debug {
-		log.Println(v)
+		log.Println(v...)
 	}
 }
 
@@ -684,4 +755,27 @@ func binSize(val int) []byte {
 func isRTCPPacket(content []byte) bool {
 	rtcpPacketType := content[5]
 	return rtcpPacketType == RTCPSenderReport || rtcpPacketType == RTCPReceiverReport
+}
+
+// handleInterleavedRTP forwards an RTP packet (with 4 byte interleaved header) to the
+// proxy queue and demuxer. A non-nil error means the stream must be stopped.
+func (client *RTSPClient) handleInterleavedRTP(content *[]byte) error {
+	if client.options.OutgoingProxy {
+		if len(client.OutgoingProxyQueue) < 2000 {
+			client.OutgoingProxyQueue <- content
+		} else {
+			return errors.New("RTSP Client OutgoingProxy Chanel Full")
+		}
+	}
+	pkt, got := client.RTPDemuxer(content)
+	if !got {
+		return nil
+	}
+	for _, i2 := range pkt {
+		if len(client.OutgoingPacketQueue) > 2000 {
+			return errors.New("RTSP Client OutgoingPacket Chanel Full")
+		}
+		client.OutgoingPacketQueue <- i2
+	}
+	return nil
 }
