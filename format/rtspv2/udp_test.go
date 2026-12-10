@@ -17,6 +17,9 @@ const testSDP = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=t\r\nt=0 0\r\n" +
 
 // fakeServer is a minimal RTSP server. If rejectUDP is set it answers 461 to UDP SETUP;
 // if blackhole is set it accepts UDP SETUP but never sends RTP.
+// teardowns receives the Session header of each TEARDOWN seen by a fake server.
+var teardowns = make(chan string, 16)
+
 func fakeServer(t *testing.T, rejectUDP, blackhole bool) (addr string, tcpSetups, udpSetups *int) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -120,6 +123,10 @@ func serve(c net.Conn, rejectUDP, blackhole bool, tcpSetups, udpSetups *int) {
 				}()
 			}
 		case "TEARDOWN":
+			select {
+			case teardowns <- hdr["Session"]:
+			default:
+			}
 			return
 		}
 	}
@@ -181,11 +188,23 @@ func TestAutoFallbackOnReject(t *testing.T) {
 
 func TestAutoFallbackOnNoData(t *testing.T) {
 	addr, tcp, udp := fakeServer(t, false, true)
+	for len(teardowns) > 0 { // drop those left over from earlier tests
+		<-teardowns
+	}
 	c, err := Dial(opts(addr, "auto"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	// the abandoned UDP session must be torn down (the TCP one is still open)
+	select {
+	case session := <-teardowns:
+		if session != "1234" {
+			t.Fatalf("TEARDOWN session %q", session)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no TEARDOWN for abandoned UDP session")
+	}
 	recvPacket(t, c)
 	if *udp != 1 || *tcp != 1 {
 		t.Fatalf("udp=%d tcp=%d", *udp, *tcp)

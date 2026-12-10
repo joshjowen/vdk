@@ -174,6 +174,11 @@ func dial(options RTSPClientOptions) (rc *RTSPClient, rerr error) {
 		if rerr != nil {
 			client.closeUDP()
 			if client.conn != nil {
+				// release a session the server already created, e.g. before the TCP fallback
+				if client.session != "" {
+					client.conn.SetDeadline(time.Now().Add(time.Second))
+					client.request(TEARDOWN, nil, client.control, false, true)
+				}
 				client.conn.Close()
 			}
 		}
